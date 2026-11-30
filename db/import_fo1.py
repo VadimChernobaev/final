@@ -59,6 +59,7 @@ def main():
     sources = (
         ("FO1.csv", "A", "fo1_deal_id"),
         ("FO2.csv", "C", "fo2_deal_id"),
+        ("BO1.csv", "B", "bo1_deal_id"),
     )
 
     results = []

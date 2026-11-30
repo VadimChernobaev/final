@@ -8,6 +8,7 @@ GLOBAL_ID = "GID-8eb51edf"
 SOURCES = {
     ("FO1", "f1_6785aabb"): ("A", "FO1.csv"),
     ("FO2", "f2_5785840a"): ("C", "FO2.csv"),
+    ("BO1", "b1_f2_5785840a_0001"): ("B", "BO1.csv"),
 }
 
 
@@ -29,9 +30,9 @@ def main():
 
     found = {(row["source_system"], row["local_deal_id"]) for row in control_links}
     if found != SOURCES.keys() or len(control_links) != len(SOURCES):
-        raise SystemExit("В result_links.csv нужны две однозначные контрольные привязки.")
+        raise SystemExit("В result_links.csv нужны три однозначные контрольные привязки.")
     if any(row["global_id"] != GLOBAL_ID for row in control_links):
-        raise SystemExit(f"Ожидались две привязки к {GLOBAL_ID}.")
+        raise SystemExit(f"Ожидались три привязки к {GLOBAL_ID}.")
 
     added = 0
     with closing(sqlite3.connect(f"{database.as_uri()}?mode=rw", uri=True)) as connection:
