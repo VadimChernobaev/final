@@ -29,7 +29,7 @@ def load_and_process():
         st.error(f"Не найден файл: {e.filename}. Проверьте папку data/raw/")
         st.stop()
 
-    master, anomalies, links, metrics = run_matching(fo1, fo2, bo1, bo1_p, bo2, bo2_c)
+    master, anomalies, links, metrics = run_matching(str(ROOT_DIR / "global_id.db"))
     return master, anomalies, links, metrics
 
 
