@@ -8,9 +8,8 @@ from pathlib import Path
 def import_csv(connection, csv_path, source_system, local_id_column):
     with csv_path.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source, strict=True)
-        required_columns = {local_id_column, "global_id"}
-        if not required_columns.issubset(reader.fieldnames or []):
-            raise ValueError(f"В {csv_path.name} нужны столбцы {local_id_column} и global_id")
+        if local_id_column not in (reader.fieldnames or []):
+            raise ValueError(f"В {csv_path.name} нужен столбец {local_id_column}")
 
         added = 0
         for row in reader:
@@ -35,7 +34,7 @@ def import_csv(connection, csv_path, source_system, local_id_column):
                     csv_path.name,
                     reader.line_num,
                     row[local_id_column],
-                    row["global_id"],
+                    row.get("global_id"),
                     json.dumps(row, ensure_ascii=False),
                 ),
             )
@@ -59,6 +58,10 @@ def main():
     sources = (
         ("FO1.csv", "A", "fo1_deal_id"),
         ("FO2.csv", "C", "fo2_deal_id"),
+        ("BO1.csv", "B", "bo1_deal_id"),
+        ("BO1_portfolio.csv", "B", "bo1_deal_id"),
+        ("BO2.csv", "D", "bo2_deal_id"),
+        ("BO2_cashflows.csv", "D", "bo2_deal_id"),
     )
 
     results = []
