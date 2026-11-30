@@ -326,7 +326,7 @@ def run_matching(
             "deal_no": r["deal_no_clean"],
             "deal_type": r.get("deal_type"),
             "amount": r["amount_num"],
-            "reason": f"Запись BO2 без пары в FO (fo2_id={r['fo2_deal_id']})",
+            "reason": f"Запись BO2 без пары в FO - (fo2_id={r['fo2_deal_id']})",
         })
 
     anomalies_df = pd.DataFrame(anomalies_list)
