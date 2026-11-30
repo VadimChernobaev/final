@@ -20,7 +20,7 @@ import pandas as pd
 
 # ---------------------------------------------------------------------------
 # 1. Соответствие полей: общее поле -> колонка в выгрузке.
-#    Это единственное место, где оно описано (Excel-таблица строится отсюда же).
+#    Для каждой выгрузки загружается из field_mapping.xlsx.
 # ---------------------------------------------------------------------------
 COMMON_FIELDS = [
     "global_id_norm", "fo2_id", "deal_no_norm", "amount", "currency",
@@ -28,37 +28,49 @@ COMMON_FIELDS = [
     "valuation_date", "cashflow_date", "leg", "counterparty_inn",
 ]
 
-SOURCES = {
-    "FO1": {"system": "A", "local_id": "fo1_deal_id", "fields": {
-        "global_id_norm": "global_id", "fo2_id": "fo2_ref_id",
-        "deal_no_norm": "deal_no", "amount": "amount", "currency": "currency",
-        "trade_date": "trade_date", "maturity_date": "maturity_date",
-        "review_date": "review_date", "counterparty_inn": "counterparty_inn"}},
-    "FO2": {"system": "C", "local_id": "fo2_deal_id", "fields": {
-        "global_id_norm": "global_id", "fo2_id": "fo2_deal_id",
-        "deal_no_norm": "deal_no", "amount": "amount",
-        "trade_date": "trade_date", "maturity_date": "maturity_date",
-        "leg": "leg", "counterparty_inn": "counterparty_inn"}},
-    "BO1": {"system": "B", "local_id": "bo1_deal_id", "fields": {
-        "global_id_norm": "global_id", "fo2_id": "fo2_deal_id",
-        "deal_no_norm": "deal_no", "amount": "amount", "currency": "currency",
-        "trade_date": "trade_date", "maturity_date": "maturity_date",
-        "report_date": "report_date", "leg": "leg",
-        "counterparty_inn": "counterparty_inn"}},
-    "BO1_portfolio": {"system": "B", "local_id": "bo1_deal_id", "fields": {
-        "currency": "currency", "report_date": "report_date",
-        "valuation_date": "valuation_date"}},
-    "BO2": {"system": "D", "local_id": "bo2_deal_id", "fields": {
-        "global_id_norm": "global_id", "fo2_id": "fo2_deal_id",
-        "deal_no_norm": "deal_no", "amount": "volume_amount",
-        "currency": "currency", "trade_date": "trade_date",
-        "maturity_date": "maturity_date", "report_date": "report_date",
-        "leg": "leg", "counterparty_inn": "counterparty_inn"}},
-    "BO2_cashflows": {"system": "D", "local_id": "bo2_deal_id", "fields": {
-        "global_id_norm": "global_id", "fo2_id": "fo2_deal_id",
-        "deal_no_norm": "deal_no", "amount": "amount", "currency": "currency",
-        "cashflow_date": "cashflow_date", "leg": "leg"}},
-}
+def read_field_mapping():
+    mapping_path = Path(__file__).with_name("field_mapping.xlsx")
+    try:
+        table = pd.read_excel(
+            mapping_path, sheet_name="Соответствие полей",
+            engine="openpyxl", dtype=str, keep_default_na=False,
+        )
+    except ImportError as error:
+        raise RuntimeError(
+            "Для чтения field_mapping.xlsx установи openpyxl: python -m pip install openpyxl"
+        ) from error
+
+    fields = table.set_index("Общее поле", verify_integrity=True)
+    required = {"system", "local_id", *COMMON_FIELDS}
+    missing = required.difference(fields.index)
+    if missing:
+        raise ValueError(f"В field_mapping.xlsx отсутствуют поля: {', '.join(sorted(missing))}")
+
+    sources = {}
+    for header in fields.columns:
+        if header in {"Тип", "Правило нормализации"}:
+            continue
+        match = re.fullmatch(r"([A-Za-z0-9_]+) \(([A-D])\)", header)
+        if not match:
+            raise ValueError(f"Неизвестный заголовок выгрузки: {header!r}")
+        name, system = match.groups()
+        column = fields[header].str.strip()
+        local_id = column["local_id"]
+        if name in sources or column["system"] != system or not local_id or local_id.startswith("-"):
+            raise ValueError(f"Проверь код системы и local_id для {header} в field_mapping.xlsx.")
+
+        sources[name] = {
+            "system": system,
+            "local_id": local_id,
+            "fields": {
+                field: column[field] for field in COMMON_FIELDS
+                if column[field] and not column[field].startswith("-")
+            },
+        }
+
+    if len(sources) != 6:
+        raise ValueError("В field_mapping.xlsx должны быть описаны шесть выгрузок.")
+    return sources
 
 
 # ---------------------------------------------------------------------------
@@ -182,16 +194,27 @@ CREATE INDEX idx_rec_fo2 ON records(fo2_id);
 
 def load_all(data_dir, db_path):
     """Загружает все выгрузки в SQLite. Возвращает статистику."""
+    sources = read_field_mapping()
+    frames = {}
+    for name, cfg in sources.items():
+        path = Path(data_dir) / f"{name}.csv"
+        df = read_csv(path)
+        required = {cfg["local_id"], *cfg["fields"].values()}
+        missing = required.difference(df.columns)
+        if missing:
+            raise ValueError(f"В {path.name} отсутствуют столбцы: {', '.join(sorted(missing))}")
+        frames[name] = df
+
     con = sqlite3.connect(db_path)
     con.executescript(SCHEMA)
     row_id, stats = 0, {}
-    for name, cfg in SOURCES.items():
-        df = read_csv(Path(data_dir) / f"{name}.csv")
+    for name, cfg in sources.items():
+        df = frames[name]
         n_issues = 0
         for i, row in enumerate(df.to_dict("records"), start=2):  # строка 1 - заголовок
             row_id += 1
             rec, issues = convert_row(cfg, row)
-            raw_gid = clean(row.get("global_id", ""))
+            raw_gid = clean(row.get(cfg["fields"].get("global_id_norm"), ""))
             con.execute("INSERT INTO source_rows VALUES (?,?,?,?,?,?,?)",
                         (row_id, cfg["system"], name, i, clean(row[cfg["local_id"]]),
                          raw_gid, json.dumps(row, ensure_ascii=False)))
