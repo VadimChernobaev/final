@@ -1,6 +1,7 @@
 import hashlib
 import re
 import time
+from collections import defaultdict
 import numpy as np
 import pandas as pd
 
@@ -65,6 +66,56 @@ def _norm_currency(val) -> str | None:
     return str(val).strip().upper()
 
 
+def is_raw_id_corrupted(val) -> bool:
+    if pd.isna(val) or str(val).strip() == "":
+        return False
+    return clean_global_id(val) is None
+
+
+def clean_text(val) -> str | None:
+    if pd.isna(val) or str(val).strip() == "":
+        return None
+    return re.sub(r"\s+", " ", str(val).strip().lower())
+
+
+def to_iso_date(val) -> str | None:
+    if pd.isna(val) or str(val).strip() == "":
+        return None
+    dt = pd.to_datetime(str(val).strip(), dayfirst=True, errors="coerce")
+    return dt.strftime("%Y-%m-%d") if pd.notna(dt) else None
+def build_normalized_df(
+    fo1: pd.DataFrame,
+    fo2: pd.DataFrame,
+    bo1: pd.DataFrame,
+    bo2: pd.DataFrame,
+) -> pd.DataFrame:
+    def _build(sys_name: str, df_sys: pd.DataFrame, id_col: str, fo2_col: str | None) -> pd.DataFrame:
+        return pd.DataFrame({
+            "system": sys_name,
+            "local_id": df_sys[id_col],
+            "global_id_norm": df_sys["resolved_gid"],
+            "fo2_id": df_sys[fo2_col] if fo2_col and fo2_col in df_sys.columns else None,
+            "deal_no_norm": df_sys["deal_no_clean"],
+            "amount": df_sys["amount_num"],
+            "currency": df_sys["curr_clean"] if "curr_clean" in df_sys.columns else None,
+            "trade_date": df_sys["trade_date_iso"],
+            "maturity_date": df_sys["maturity_date_iso"],
+            "leg": df_sys["leg"] if "leg" in df_sys.columns else None,
+            "counterparty_inn": df_sys["cp_inn_clean"],
+            "raw_id_corrupted": df_sys["raw_id_corrupted"],
+        })
+
+    return pd.concat(
+        [
+            _build("FO1", fo1, "fo1_deal_id", "fo2_ref_clean"),
+            _build("FO2", fo2, "fo2_deal_id", "fo2_id_clean"),
+            _build("BO1", bo1, "bo1_deal_id", "fo2_id_clean"),
+            _build("BO2", bo2, "bo2_deal_id", "fo2_id_clean"),
+        ],
+        ignore_index=True,
+    )
+
+
 def run_matching(
     fo1_df: pd.DataFrame,
     fo2_df: pd.DataFrame,
@@ -72,7 +123,8 @@ def run_matching(
     bo1_port_df: pd.DataFrame,
     bo2_df: pd.DataFrame,
     bo2_cf_df: pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    return_normalized: bool = False,
+):
     start_time = time.time()
 
     fo1, fo2 = fo1_df.copy(), fo2_df.copy()
@@ -103,6 +155,25 @@ def run_matching(
         bo_df["amount_num"] = bo_df[amt_col].apply(parse_amount)
         bo_df["curr_clean"] = (
             bo_df["currency"].apply(_norm_currency) if "currency" in bo_df.columns else None
+        )
+
+    for df_sys in (fo1, fo2, bo1, bo2):
+        df_sys["raw_id_corrupted"] = df_sys["global_id"].apply(is_raw_id_corrupted)
+        df_sys["trade_date_iso"] = (
+            df_sys["trade_date"].apply(to_iso_date) if "trade_date" in df_sys.columns else None
+        )
+        df_sys["maturity_date_iso"] = (
+            df_sys["maturity_date"].apply(to_iso_date) if "maturity_date" in df_sys.columns else None
+        )
+        df_sys["cp_name_clean"] = (
+            df_sys["counterparty_name"].apply(clean_text) if "counterparty_name" in df_sys.columns else None
+        )
+        df_sys["cp_inn_clean"] = (
+            df_sys["counterparty_inn"].apply(
+                lambda x: str(x).strip() if pd.notna(x) and str(x).strip() != "" else None
+            )
+            if "counterparty_inn" in df_sys.columns
+            else None
         )
 
     bo1_port["qty_num"] = bo1_port["quantity"].apply(parse_amount)
@@ -150,29 +221,48 @@ def run_matching(
         seed = str(row["fo1_id_clean"] or row["deal_no_clean"] or row.name)
         return make_fallback_gid(seed), "generated_gid"
 
-    fo1_res = fo1.apply(resolve_fo1_gid, axis=1)
-    fo1["resolved_gid"] = [r[0] for r in fo1_res]
-    fo1["link_method"] = [r[1] for r in fo1_res]
+    fo1["resolved_gid"], fo1["link_method"] = zip(*fo1.apply(resolve_fo1_gid, axis=1))
 
     f1_by_id = dict(zip(fo1["fo1_id_clean"].dropna(), fo1["resolved_gid"]))
     f1_by_f2ref = dict(zip(fo1["fo2_ref_clean"].dropna(), fo1["resolved_gid"]))
     f1_by_dealno = dict(zip(fo1["deal_no_clean"].dropna(), fo1["resolved_gid"]))
     valid_gids = set(fo1["resolved_gid"].dropna())
 
+    # Запасной ключ (ИНН, дата, сумма): храним множество всех уникальных GID
+    f1_gids_by_business_key: dict[tuple, set[str]] = defaultdict(set)
+    for _, r in fo1.iterrows():
+        if pd.notna(r["cp_inn_clean"]) and pd.notna(r["trade_date_iso"]) and pd.notna(r["amount_num"]):
+            key = (r["cp_inn_clean"], r["trade_date_iso"], round(float(r["amount_num"]), 2))
+            f1_gids_by_business_key[key].add(r["resolved_gid"])
+
+    def _lookup_business_key(row) -> tuple[str | None, bool]:
+        """Возвращает (gid, is_ambiguous). Если найдено >= 2 GID, связь не ставится."""
+        if pd.notna(row.get("cp_inn_clean")) and pd.notna(row.get("trade_date_iso")) and pd.notna(row.get("amount_num")):
+            key = (row["cp_inn_clean"], row["trade_date_iso"], round(float(row["amount_num"]), 2))
+            matched_gids = f1_gids_by_business_key.get(key, set())
+            if len(matched_gids) == 1:
+                return next(iter(matched_gids)), False
+            if len(matched_gids) >= 2:
+                return None, True
+        return None, False
+
     def resolve_fo2_gid(row):
         if pd.notna(row["fo1_id_clean"]) and row["fo1_id_clean"] in f1_by_id:
-            return f1_by_id[row["fo1_id_clean"]], "fo1_deal_id"
+            return f1_by_id[row["fo1_id_clean"]], "fo1_deal_id", False
         if pd.notna(row["gid_clean"]) and row["gid_clean"] in valid_gids:
-            return row["gid_clean"], "global_id"
+            return row["gid_clean"], "global_id", False
         if pd.notna(row["fo2_id_clean"]) and row["fo2_id_clean"] in f1_by_f2ref:
-            return f1_by_f2ref[row["fo2_id_clean"]], "fo2_ref_id"
+            return f1_by_f2ref[row["fo2_id_clean"]], "fo2_ref_id", False
         if pd.notna(row["deal_no_clean"]) and row["deal_no_clean"] in f1_by_dealno:
-            return f1_by_dealno[row["deal_no_clean"]], "deal_no"
-        return None, None
+            return f1_by_dealno[row["deal_no_clean"]], "deal_no", False
+        biz_gid, is_ambiguous = _lookup_business_key(row)
+        if biz_gid:
+            return biz_gid, "inn_date_amount", False
+        return None, None, is_ambiguous
 
-    fo2_res = fo2.apply(resolve_fo2_gid, axis=1)
-    fo2["resolved_gid"] = [r[0] for r in fo2_res]
-    fo2["link_method"] = [r[1] for r in fo2_res]
+    fo2["resolved_gid"], fo2["link_method"], fo2["biz_key_ambiguous"] = zip(
+        *fo2.apply(resolve_fo2_gid, axis=1)
+    )
 
     f2_to_gid = (
         fo2.dropna(subset=["fo2_id_clean", "resolved_gid"])
@@ -183,23 +273,26 @@ def run_matching(
 
     def resolve_bo_gid(row):
         if pd.notna(row["fo2_id_clean"]) and row["fo2_id_clean"] in f2_to_gid:
-            return f2_to_gid[row["fo2_id_clean"]], "fo2_deal_id"
+            return f2_to_gid[row["fo2_id_clean"]], "fo2_deal_id", False
         if pd.notna(row["fo2_id_backup"]) and row["fo2_id_backup"] in f2_to_gid:
-            return f2_to_gid[row["fo2_id_backup"]], "extracted_f2_from_bo_id"
+            return f2_to_gid[row["fo2_id_backup"]], "extracted_f2_from_bo_id", False
         if pd.notna(row["gid_clean"]) and row["gid_clean"] in valid_gids:
-            return row["gid_clean"], "global_id"
+            return row["gid_clean"], "global_id", False
         if pd.notna(row["fo2_id_clean"]) and row["fo2_id_clean"] in f1_by_f2ref:
-            return f1_by_f2ref[row["fo2_id_clean"]], "fo2_ref_id"
+            return f1_by_f2ref[row["fo2_id_clean"]], "fo2_ref_id", False
         if pd.notna(row["fo2_id_backup"]) and row["fo2_id_backup"] in f1_by_f2ref:
-            return f1_by_f2ref[row["fo2_id_backup"]], "extracted_f2_ref_id"
+            return f1_by_f2ref[row["fo2_id_backup"]], "extracted_f2_ref_id", False
         if pd.notna(row["deal_no_clean"]) and row["deal_no_clean"] in f1_by_dealno:
-            return f1_by_dealno[row["deal_no_clean"]], "deal_no"
-        return None, None
+            return f1_by_dealno[row["deal_no_clean"]], "deal_no", False
+        biz_gid, is_ambiguous = _lookup_business_key(row)
+        if biz_gid:
+            return biz_gid, "inn_date_amount", False
+        return None, None, is_ambiguous
 
     for bo_df in (bo1, bo2):
-        bo_res = bo_df.apply(resolve_bo_gid, axis=1)
-        bo_df["resolved_gid"] = [r[0] for r in bo_res]
-        bo_df["link_method"] = [r[1] for r in bo_res]
+        bo_df["resolved_gid"], bo_df["link_method"], bo_df["biz_key_ambiguous"] = zip(
+            *bo_df.apply(resolve_bo_gid, axis=1)
+        )
     fo2_agg = fo2.dropna(subset=["resolved_gid"]).groupby("resolved_gid", as_index=False).agg(
         fo2_deal_ids=("fo2_deal_id", lambda x: ", ".join(sorted(set(x.dropna())))),
         fo2_legs_count=("fo2_deal_id", "count"),
@@ -227,17 +320,24 @@ def run_matching(
 
     master_cols = [
         "resolved_gid", "fo1_deal_id", "deal_no_clean", "deal_type",
-        "amount_num", "currency", "trade_date", "maturity_date",
-        "counterparty_name", "counterparty_inn",
+        "amount_num", "currency", "trade_date_iso", "maturity_date_iso",
+        "cp_name_clean", "cp_inn_clean",
     ]
     master = fo1[master_cols].rename(
-        columns={"resolved_gid": "global_id", "deal_no_clean": "deal_no", "amount_num": "fo1_amount"}
+        columns={
+            "resolved_gid": "global_id",
+            "deal_no_clean": "deal_no",
+            "amount_num": "fo1_amount",
+            "trade_date_iso": "trade_date",
+            "maturity_date_iso": "maturity_date",
+            "cp_name_clean": "counterparty_name",
+            "cp_inn_clean": "counterparty_inn",
+        }
     )
 
     master = master.merge(fo2_agg, left_on="global_id", right_on="resolved_gid", how="left").drop(columns=["resolved_gid"])
     master = master.merge(bo1_agg, left_on="global_id", right_on="resolved_gid", how="left").drop(columns=["resolved_gid"])
     master = master.merge(bo2_agg, left_on="global_id", right_on="resolved_gid", how="left").drop(columns=["resolved_gid"])
-
     def evaluate_row(row):
         reasons = []
         has_fo2 = pd.notna(row["fo2_deal_ids"])
@@ -280,9 +380,11 @@ def run_matching(
 
         return ("ANOMALY", "; ".join(reasons)) if reasons else ("MATCHED_1_TO_1", "ОК")
 
-    status_res = master.apply(evaluate_row, axis=1)
-    master["match_status"] = [r[0] for r in status_res]
-    master["anomaly_reason"] = [r[1] for r in status_res]
+    master["match_status"], master["anomaly_reason"] = zip(*master.apply(evaluate_row, axis=1))
+
+    def _missing_fields_note(row, fields: list[str]) -> str:
+        missing = [f for f in fields if f in row.index and (pd.isna(row[f]) or str(row[f]).strip() == "")]
+        return f" | Отсутствуют поля: {', '.join(missing)}" if missing else ""
 
     anomalies_list = []
     for _, r in master[master["match_status"] == "ANOMALY"].iterrows():
@@ -296,38 +398,27 @@ def run_matching(
             "reason": r["anomaly_reason"],
         })
 
-    for _, r in fo2[fo2["resolved_gid"].isna()].iterrows():
-        anomalies_list.append({
-            "global_id": r["gid_clean"],
-            "source_system": "FO2",
-            "local_deal_id": r["fo2_deal_id"],
-            "deal_no": r["deal_no_clean"],
-            "deal_type": r.get("deal_type"),
-            "amount": r["amount_num"],
-            "reason": f"Запись FO2 без пары в FO1 (fo1_id={r['fo1_deal_id']})",
-        })
-
-    for _, r in bo1[bo1["resolved_gid"].isna()].iterrows():
-        anomalies_list.append({
-            "global_id": r["gid_clean"],
-            "source_system": "BO1",
-            "local_deal_id": r["bo1_deal_id"],
-            "deal_no": r["deal_no_clean"],
-            "deal_type": r.get("deal_type"),
-            "amount": r["amount_num"],
-            "reason": f"Запись BO1 без пары в FO (fo2_id={r['fo2_deal_id']})",
-        })
-
-    for _, r in bo2[bo2["resolved_gid"].isna()].iterrows():
-        anomalies_list.append({
-            "global_id": r["gid_clean"],
-            "source_system": "BO2",
-            "local_deal_id": r["bo2_deal_id"],
-            "deal_no": r["deal_no_clean"],
-            "deal_type": r.get("deal_type"),
-            "amount": r["amount_num"],
-            "reason": f"Запись BO2 без пары в FO - (fo2_id={r['fo2_deal_id']})",
-        })
+    check_cols = ["global_id", "deal_no", "currency", "trade_date", "counterparty_inn"]
+    for sys_name, df_sys, id_col, base_reason in [
+        ("FO2", fo2, "fo2_deal_id", "Запись FO2 без пары в FO1"),
+        ("BO1", bo1, "bo1_deal_id", "Запись BO1 без пары в FO"),
+        ("BO2", bo2, "bo2_deal_id", "Запись BO2 без пары в FO"),
+    ]:
+        for _, r in df_sys[df_sys["resolved_gid"].isna()].iterrows():
+            if r.get("biz_key_ambiguous"):
+                reason_text = "Найдено несколько сделок с одинаковыми ИНН, датой и суммой"
+            else:
+                note = _missing_fields_note(r, check_cols)
+                reason_text = f"{base_reason}{note}"
+            anomalies_list.append({
+                "global_id": r["gid_clean"],
+                "source_system": sys_name,
+                "local_deal_id": r[id_col],
+                "deal_no": r["deal_no_clean"],
+                "deal_type": r.get("deal_type"),
+                "amount": r["amount_num"],
+                "reason": reason_text,
+            })
 
     anomalies_df = pd.DataFrame(anomalies_list)
 
@@ -364,19 +455,25 @@ def run_matching(
         "processing_time_sec": round(time.time() - start_time, 3),
     }
 
+    if return_normalized:
+        normalized_df = build_normalized_df(fo1, fo2, bo1, bo2)
+        return master, anomalies_df, links_df, normalized_df, metrics
+
     return master, anomalies_df, links_df, metrics
 
 
 if __name__ == "__main__":
-    m_df, a_df, l_df, stats = run_matching(
+    m_df, a_df, l_df, norm_df, stats = run_matching(
         pd.read_csv("FO1.csv"),
         pd.read_csv("FO2.csv"),
         pd.read_csv("BO1.csv"),
         pd.read_csv("BO1_portfolio.csv"),
         pd.read_csv("BO2.csv"),
         pd.read_csv("BO2_cashflows.csv"),
+        return_normalized=True,
     )
     print(stats)
     m_df.to_csv("result_master_1to1.csv", index=False)
     a_df.to_csv("result_anomalies.csv", index=False)
     l_df.to_csv("result_links.csv", index=False)
+    norm_df.to_csv("result_normalized.csv", index=False)
